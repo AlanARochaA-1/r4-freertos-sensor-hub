@@ -1,151 +1,140 @@
 #include <Arduino.h>
 #include <Arduino_FreeRTOS.h>
 
-// put function declarations here:
-//int myFunction(int, int);
-
-//void setup() {
-  // put your setup code here, to run once:
-//  int result = myFunction(2, 3);
-//}
-
-//void loop() {
-  // put your main code here, to run repeatedly:
-//}
-
-// put function definitions here:
-//int myFunction(int x, int y) {
-//  return x + y;
-//}
-
-
-//Upgrade 1: Bare-Metal Register Control (Zero digitalWrite or delay)
-
-// Set P111 corresponds to Bit 11 of Port 1 on the Renesas RA4M1
-//#define LED_PIN_MASK (1U << 11)
-
-//void setup() {
-//  Serial.begin(115200);
-
-  //Set P111 direction to OUTPUT directly via the Port Direction Register (PDR)
-//  R_PORT1->PDR |= LED_PIN_MASK;
-//}
-
-//void loop(){
-//  static uint32_t last_tick = 0;
-//  uint32_t now = millis();
-
-  //Non-blocking 500ms timer (never freeze the CPU with delay())
-//  if (now - last_tick >= 500) {
-//    last_tick = now;
-
-    //Toggle P111 directly in the Port Output Data Register (PODR)
-//    R_PORT1->PODR ^= LED_PIN_MASK;
-
-//    Serial.print("[Register Write] R_PORT1->P0DR = 0x");
-//    Serial.println(R_PORT1->PODR, HEX);
-//  }
-//}
-
-//P111 corresponds to Bit 11 of Port 1 (Built-in LED)
 #define LED_PIN_MASK (1U << 11)
 
-//Data Structure passed safely between FreeRTOS tasks
 typedef struct {
   uint32_t timestamp_ms;
   float accel_x;
   float accel_y;
   float accel_z;
   float temp_c;
-} TelemtryPacket_t;
+} TelemetryPacket_t;
 
-//Global FreeRTOS Queue handle
-QueueHandle_t xTelemtryQueue;
+QueueHandle_t xTelemetryQueue;
 
+// Shared configuration variables controlled by PC commands
+volatile bool g_streaming_enabled = true;
+volatile uint32_t g_sample_period_ms = 50; // Default: 20 Hz
 
-//----------------------------------------------------------------------------
-// TASK 1 (Producer): Simulates 20 Hz MPU-6050 sampling & toggles hardware LED
-//----------------------------------------------------------------------------
-void vSensorTask(void *pvParameters){
+// ---------------------------------------------------------------------------
+// TASK 1 (Producer): Samples sensor at dynamic rate when streaming is enabled
+// ---------------------------------------------------------------------------
+void vSensorTask(void *pvParameters) {
   (void)pvParameters;
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(50); //50ms = 20Hz sample rate
-
   uint8_t led_counter = 0;
   float phase = 0.0f;
 
-  for (;;){
-    // 1. Toggle hardware LED every 10 samples (500ms) via direct register write 
-    if (++led_counter >= 10){
-      led_counter = 0;
-      R_PORT1->PODR ^= LED_PIN_MASK;
+  for (;;) {
+    // Read current period safely
+    TickType_t xFrequency = pdMS_TO_TICKS(g_sample_period_ms);
+
+    if (g_streaming_enabled) {
+      if (++led_counter >= 10) {
+        led_counter = 0;
+        R_PORT1->PODR ^= LED_PIN_MASK;
+      }
+
+      TelemetryPacket_t packet;
+      packet.timestamp_ms = millis();
+      packet.accel_x = sinf(phase) * 1.0f;
+      packet.accel_y = cosf(phase) * 0.5f;
+      packet.accel_z = 9.81f + (sinf(phase * 2.0f) * 0.1f);
+      packet.temp_c  = 24.5f + (sinf(phase * 0.2f) * 0.5f);
+      phase += 0.15f;
+
+      xQueueSend(xTelemetryQueue, &packet, 0);
+    } else {
+      // Turn LED solid OFF when paused
+      R_PORT1->PODR &= ~LED_PIN_MASK;
     }
-    // 2. Generate synthetic IMU waves (we will swap this for I2C MPU-6959 reads)
-    TelemtryPacket_t packet;
-    packet.timestamp_ms = millis();                
-    packet.accel_x = sinf(phase) * 1.0f;           //Simulated +/- 1.0g wave
-    packet.accel_y = cosf(phase) * 0.5f;           //Simulated +/- 0.5g wave
-    packet.accel_z = 9.81f + (sinf(phase * 2.0f) * 0.1f); //Gravity + noise
-    packet.temp_c = 24.5f + (sinf(phase * 0.2f) * 0.5f); // Simulated die temp
-    phase += 0.15f;
 
-    // 3. Push packet into thread-safe FreeRTOS queue (do not block if full)
-    xQueueSend(xTelemtryQueue, &packet, 0);
-
-    // 4. Sleep until exact next 50ms hardware tick
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
   }
 }
 
-//-------------------------------------------------------------------------
-// TASK 2: (Consumer): Waits for queued packets and streams over USB Serial
-//-------------------------------------------------------------------------
-void vTelemtryTask(void *pvParameters){
+// ---------------------------------------------------------------------------
+// Helper: Parses incoming host commands terminated by '\n'
+// ---------------------------------------------------------------------------
+void processHostCommand(String cmd) {
+  cmd.trim();
+  cmd.toUpperCase();
+
+  if (cmd == "PING") {
+    Serial.println("ACK:PONG");
+  } else if (cmd == "START") {
+    g_streaming_enabled = true;
+    Serial.println("ACK:STARTED");
+  } else if (cmd == "STOP") {
+    g_streaming_enabled = false;
+    xQueueReset(xTelemetryQueue); // Flush stale packets
+    Serial.println("ACK:STOPPED");
+  } else if (cmd.startsWith("RATE=")) {
+    int hz = cmd.substring(5).toInt();
+    if (hz >= 1 && hz <= 100) {
+      g_sample_period_ms = 1000 / hz;
+      Serial.print("ACK:RATE=");
+      Serial.println(hz);
+    } else {
+      Serial.println("ERR:INVALID_RATE");
+    }
+  } else if (cmd.length() > 0) {
+    Serial.println("ERR:UNKNOWN_CMD");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TASK 2 (Consumer & Command Handler): Sends telemetry & checks incoming UART
+// ---------------------------------------------------------------------------
+void vTelemetryTask(void *pvParameters) {
   (void)pvParameters;
-  TelemtryPacket_t rxPacket;
+  TelemetryPacket_t rxPacket;
+  String rxBuffer = "";
 
-  for(;;) {
-    // Block efficiently (0% CPU usage) unitl a packet arrives in the queue
-    if (xQueueReceive(xTelemtryQueue, &rxPacket, portMAX_DELAY) == pdPASS){
-      // Output clean CSV format: timestamp,ax,ay,az,temp
-      Serial.print(rxPacket.timestamp_ms);
-      Serial.print(",");
-      Serial.print(rxPacket.accel_x, 3);
-      Serial.print(",");
-      Serial.print(rxPacket.accel_y, 3);
-      Serial.print(",");
-      Serial.print(rxPacket.accel_z, 3);
-      Serial.print(",");
-      Serial.println(rxPacket.temp_c, 2);
+  for (;;) {
+    // 1. Check for incoming commands from PC without blocking
+    while (Serial.available() > 0) {
+      char c = (char)Serial.read();
+      if (c == '\n') {
+        processHostCommand(rxBuffer);
+        rxBuffer = "";
+      } else if (rxBuffer.length() < 64) {
+        rxBuffer += c;
+      }
+    }
 
+    // 2. Wait up to 10ms for a telemetry packet (keeps command response fast)
+    if (xQueueReceive(xTelemetryQueue, &rxPacket, pdMS_TO_TICKS(10)) == pdPASS) {
+      if (g_streaming_enabled) {
+        Serial.print(rxPacket.timestamp_ms);
+        Serial.print(",");
+        Serial.print(rxPacket.accel_x, 3);
+        Serial.print(",");
+        Serial.print(rxPacket.accel_y, 3);
+        Serial.print(",");
+        Serial.print(rxPacket.accel_z, 3);
+        Serial.print(",");
+        Serial.println(rxPacket.temp_c, 2);
+      }
     }
   }
 }
 
-void setup(){
+void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 3000) {
-    ; // Wait briefly for USB Serial connection 
+    ;
   }
 
-  // Configure P111 as output via Port Direction Register 
   R_PORT1->PDR |= LED_PIN_MASK;
+  xTelemetryQueue = xQueueCreate(10, sizeof(TelemetryPacket_t));
 
-  // Create a queue capable of holding 10 telemtryPacket_t structs
-  xTelemtryQueue = xQueueCreate(10, sizeof(TelemtryPacket_t));
-
-  if(xTelemtryQueue != NULL) {
-    //Create Sensor Task (Higher Priority: 2, Stack: 512 words)
+  if (xTelemetryQueue != NULL) {
     xTaskCreate(vSensorTask, "SensorTask", 512, NULL, 2, NULL);
-
-    //Create Telemtry Task (Lower Priority: 1, Stack: 512 words)
-    xTaskCreate(vTelemtryTask, "TelemtryTask", 512, NULL, 1, NULL);
-
-    //Start the FreeRTOS real-tiem scheduler
+    xTaskCreate(vTelemetryTask, "TelemetryTask", 512, NULL, 1, NULL);
     vTaskStartScheduler();
   }
 }
 
-void loop() {
-  //Never Reached once vTaskStartScheduler() takes control of the CPU
-}
+void loop() {}
