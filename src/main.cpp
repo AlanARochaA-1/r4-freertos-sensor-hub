@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Arduino_FreeRTOS.h>
+#include "mpu6050_driver.h"
 
 #define LED_PIN_MASK (1U << 11)
 
@@ -12,22 +13,23 @@ typedef struct {
 } TelemetryPacket_t;
 
 QueueHandle_t xTelemetryQueue;
+MPU6050Driver imu;
+bool g_imu_connected = false;
 
-// Shared configuration variables controlled by PC commands
 volatile bool g_streaming_enabled = true;
 volatile uint32_t g_sample_period_ms = 50; // Default: 20 Hz
 
 // ---------------------------------------------------------------------------
-// TASK 1 (Producer): Samples sensor at dynamic rate when streaming is enabled
+// TASK 1 (Producer): Reads physical MPU-6050 over I2C (or falls back if unplugged)
 // ---------------------------------------------------------------------------
 void vSensorTask(void *pvParameters) {
   (void)pvParameters;
   TickType_t xLastWakeTime = xTaskGetTickCount();
   uint8_t led_counter = 0;
   float phase = 0.0f;
+  MPU6050_Data_t imuData;
 
   for (;;) {
-    // Read current period safely
     TickType_t xFrequency = pdMS_TO_TICKS(g_sample_period_ms);
 
     if (g_streaming_enabled) {
@@ -38,15 +40,24 @@ void vSensorTask(void *pvParameters) {
 
       TelemetryPacket_t packet;
       packet.timestamp_ms = millis();
-      packet.accel_x = sinf(phase) * 1.0f;
-      packet.accel_y = cosf(phase) * 0.5f;
-      packet.accel_z = 9.81f + (sinf(phase * 2.0f) * 0.1f);
-      packet.temp_c  = 24.5f + (sinf(phase * 0.2f) * 0.5f);
-      phase += 0.15f;
+
+      if (g_imu_connected && imu.readAll(imuData)) {
+        // Real physical MPU-6050 readings
+        packet.accel_x = imuData.accel_x_g;
+        packet.accel_y = imuData.accel_y_g;
+        packet.accel_z = imuData.accel_z_g;
+        packet.temp_c  = imuData.temp_c;
+      } else {
+        // Fallback synthetic signal if sensor is unplugged
+        packet.accel_x = sinf(phase) * 1.0f;
+        packet.accel_y = cosf(phase) * 0.5f;
+        packet.accel_z = 1.0f + (sinf(phase * 2.0f) * 0.05f);
+        packet.temp_c  = 24.5f + (sinf(phase * 0.2f) * 0.5f);
+        phase += 0.15f;
+      }
 
       xQueueSend(xTelemetryQueue, &packet, 0);
     } else {
-      // Turn LED solid OFF when paused
       R_PORT1->PODR &= ~LED_PIN_MASK;
     }
 
@@ -54,21 +65,20 @@ void vSensorTask(void *pvParameters) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helper: Parses incoming host commands terminated by '\n'
-// ---------------------------------------------------------------------------
 void processHostCommand(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
 
   if (cmd == "PING") {
     Serial.println("ACK:PONG");
+  } else if (cmd == "STATUS") {
+    Serial.println(g_imu_connected ? "ACK:IMU_ONLINE" : "ACK:IMU_SIMULATED");
   } else if (cmd == "START") {
     g_streaming_enabled = true;
     Serial.println("ACK:STARTED");
   } else if (cmd == "STOP") {
     g_streaming_enabled = false;
-    xQueueReset(xTelemetryQueue); // Flush stale packets
+    xQueueReset(xTelemetryQueue);
     Serial.println("ACK:STOPPED");
   } else if (cmd.startsWith("RATE=")) {
     int hz = cmd.substring(5).toInt();
@@ -84,16 +94,12 @@ void processHostCommand(String cmd) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// TASK 2 (Consumer & Command Handler): Sends telemetry & checks incoming UART
-// ---------------------------------------------------------------------------
 void vTelemetryTask(void *pvParameters) {
   (void)pvParameters;
   TelemetryPacket_t rxPacket;
   String rxBuffer = "";
 
   for (;;) {
-    // 1. Check for incoming commands from PC without blocking
     while (Serial.available() > 0) {
       char c = (char)Serial.read();
       if (c == '\n') {
@@ -104,7 +110,6 @@ void vTelemetryTask(void *pvParameters) {
       }
     }
 
-    // 2. Wait up to 10ms for a telemetry packet (keeps command response fast)
     if (xQueueReceive(xTelemetryQueue, &rxPacket, pdMS_TO_TICKS(10)) == pdPASS) {
       if (g_streaming_enabled) {
         Serial.print(rxPacket.timestamp_ms);
@@ -128,8 +133,11 @@ void setup() {
   }
 
   R_PORT1->PDR |= LED_PIN_MASK;
-  xTelemetryQueue = xQueueCreate(10, sizeof(TelemetryPacket_t));
 
+  // Attempt to initialize physical MPU-6050 over I2C
+  g_imu_connected = imu.begin(Wire);
+
+  xTelemetryQueue = xQueueCreate(10, sizeof(TelemetryPacket_t));
   if (xTelemetryQueue != NULL) {
     xTaskCreate(vSensorTask, "SensorTask", 512, NULL, 2, NULL);
     xTaskCreate(vTelemetryTask, "TelemetryTask", 512, NULL, 1, NULL);
